@@ -5355,19 +5355,20 @@ const used = new Set();   // keys a page has asked for; only these get CSS rules
 F.IMG = {};               // key -> 'emb:<key>' token understood by F.plate
 const cls = key => 'ph-' + String(key).replace(/[^\w-]/g, '_');
 let styleEl = null, pending = false;
-const src = k => up[k] || PHOTOS[k] || '';
+const gone = new Set(), again = {};   // built-in photos the address did not return (shared/js/photowatch.js), and rules rewritten to ask again
+const src = k => up[k] || (!gone.has(k) && PHOTOS[k]) || '';
 const focusOf = k => { const o = F.S && F.S.focus && F.S.focus[k]; return o || (!up[k] && FOCUS[k]) || null; };
 const rules = {};
 // background-size is set here too: a page rule using the background shorthand (the home hero's) would otherwise reset it
 // to auto and draw the photo at one file pixel per CSS pixel, cropped and soft on retina screens
-const rule = k => { const f = focusOf(k); return `.plate.${cls(k)}{background-image:url("${src(k)}");background-size:cover;background-position:${f ? f[0] + '% ' + f[1] + '%' : '50% 35%'}}`; };
+const rule = k => { const f = focusOf(k); return `.plate.${cls(k)}{background-image:url("${src(k)}${again[k] && !up[k] ? '#' + again[k] : ''}");background-size:cover;background-position:${f ? f[0] + '% ' + f[1] + '%' : '50% 35%'}}`; };
 const flush = () => {
   pending = false;
   if (!styleEl) { styleEl = document.createElement('style'); styleEl.id = 'flingr-photos'; (document.head || document.documentElement).appendChild(styleEl); }
   styleEl.textContent = [...used].filter(k => src(k)).map(k => rules[k] || (rules[k] = rule(k))).join('\n');
 };
 const index = () => {
-  F.IMG = {}; new Set(Object.keys(PHOTOS).concat(Object.keys(up))).forEach(k => { F.IMG[k] = 'emb:' + k; });
+  F.IMG = {}; new Set(Object.keys(PHOTOS).concat(Object.keys(up))).forEach(k => { if (src(k)) F.IMG[k] = 'emb:' + k; });
 };
 const refresh = keys => { (keys || Object.keys(rules)).forEach(k => { delete rules[k]; }); index(); flush(); };
 // Called by F.plate while rendering: registers the photo and returns its class. The rule is added before the next paint.
@@ -5376,6 +5377,17 @@ F.imgClass = token => {
   const k = token.slice(4);
   if (!used.has(k)) { used.add(k); if (!pending) { pending = true; (window.queueMicrotask || (f => Promise.resolve().then(f)))(flush); } }
   return cls(k);
+};
+/* For shared/js/photowatch.js, which notices a listed photo the address does not return (a file missing from photos/,
+   a dropped connection) so its frame is never left as an empty box. A photo that failed leaves F.IMG until the page is
+   opened again, so every page draws that slot without it (a host's other photos, or the frame's own initial); an
+   upload for the slot still shows. */
+F.photos = {
+  used, cls, all: () => Object.assign({}, PHOTOS), url: k => up[k] ? '' : (PHOTOS[k] || ''),   // uploads are data: URLs, nothing to fetch
+  reload: k => { again[k] = (again[k] || 0) + 1; delete rules[k]; flush(); },   // the file came on a later try: make the frames ask again
+  drop: k => { gone.add(k); if (!up[k]) delete F.IMG[k]; },
+  restore: k => { gone.delete(k); if (src(k)) F.IMG[k] = 'emb:' + k; },
+  fallback: (el, k) => { el.classList.remove('has-img', cls(k)); }   // the plate's own colour and initial show (main.css)
 };
 F.photoFocus = focusOf;
 F.setPhotoFocus = (k, xy) => { F.store.commit(s => { s.focus = s.focus || {}; if (xy) s.focus[k] = xy; else delete s.focus[k]; }); refresh([k]); };
@@ -9620,6 +9632,69 @@ A.bookLate = el => {
   if (S().cart && E.cartSig(S().cart) !== E.cartSig(c)) F.confirm({ title: 'Replace your booking?', body: 'Your bag holds one booking at a time.', ok: 'Replace booking' }).then(ok => ok && go()); else go();
 };
 
+})();
+
+/* ---- 06z-photowatch.js ---- */
+/* Shared by FLINGR, Velvet and Practice (copied into each build by build.js, after the site's photo store).
+   A photo is a CSS background, and a background that fails makes no sound: if the address does not return a file the
+   page lists (it was never uploaded to photos/, the connection dropped, the browser cannot read the format), the frame
+   used to stay an empty dark box for the rest of the visit. This file watches the photos a page is showing:
+   - a photo that fails is tried twice more (a dropped connection is not a missing file); if a later try works the
+     frames ask for it again
+   - a photo that still fails leaves the photo list (F.photos.drop), its frames on the page fall back to what the slot
+     draws with no photo (artwork, initials, a host's other photos), and one line goes to the error log
+   - Operations → Health has "Check photos": every listed file is asked for at this address and the missing ones are
+     named, which is the quick way to see an incomplete upload of photos/. */
+(() => {
+'use strict';
+const P = F.photos; if (!P) return;
+const st = {};              // key -> 'wait' | 'ok' | 'bad' | 'off' (failed with no connection: tried again when it is back)
+const missing = [];         // files that did not load on this visit
+const WAIT = [1200, 4000];  // pauses before the second and third try
+let timer = 0, note = 0;
+const frames = k => document.getElementsByClassName(P.cls(k));
+const shown = k => { for (const el of frames(k)) if (el.getClientRects().length) return true; return false; };
+const patch = k => { [...frames(k)].forEach(el => P.fallback(el, k)); };
+const report = () => { const n = missing.length; if (!n || !window.FLINGR_ERRLOG) return;
+  window.FLINGR_ERRLOG.push(`${n === 1 ? 'A photo' : n + ' photos'} did not load: ${missing.slice(0, 4).join(', ')}${n > 4 ? ' and ' + (n - 4) + ' more' : ''}`, 'The page lists these files but this address did not return them. Operations → Health → Check photos names every missing file.'); };
+const fail = (k, off) => { st[k] = off ? 'off' : 'bad'; const u = P.url(k); P.drop(k); patch(k);
+  if (!off) { missing.push(u); clearTimeout(note); note = setTimeout(report, 2500); } };
+const probe = (k, n) => { st[k] = 'wait'; const i = new Image();
+  i.onload = () => { st[k] = 'ok'; if (n) P.reload(k); };
+  i.onerror = () => { if (navigator.onLine === false) fail(k, true); else if (n < WAIT.length) setTimeout(() => probe(k, n + 1), WAIT[n]); else fail(k); };
+  i.src = P.url(k); };
+// Only photos a frame on the page is showing are asked for, the same ones the browser fetches for the backgrounds
+// (one request serves both), so nothing is downloaded early.
+const sweep = () => { timer = 0;
+  for (const k of P.used) { const s = st[k];
+    if (s === 'bad' || s === 'off') { if (!F.IMG[k]) patch(k); }   // a frame drawn from HTML made before the photo failed
+    else if (!s && P.url(k) && shown(k)) probe(k, 0); } };
+const kick = () => { if (!timer) timer = setTimeout(sweep, 300); };
+const imgClass = F.imgClass; F.imgClass = function () { const c = imgClass.apply(this, arguments); if (c) kick(); return c; };
+window.addEventListener('hashchange', kick); document.addEventListener('click', kick, true);
+window.addEventListener('online', () => { Object.keys(st).forEach(k => { if (st[k] === 'off') { delete st[k]; P.restore(k); } }); kick(); });
+P.missing = () => missing.slice();
+
+/* ---------- Operations → Health: is every listed file at this address? ---------- */
+const files = () => [...new Set(Object.values(P.all()))];
+// HEAD goes straight to the server (the offline worker only answers GET), so a saved copy cannot hide a missing file.
+// A page of HTML where a photo should be (a host that answers every unknown address with its home page) is missing too.
+const there = async u => {
+  if (!/^https?:$/.test(location.protocol)) return new Promise(res => { const i = new Image(); i.onload = () => res(true); i.onerror = () => res(false); i.src = u; });
+  try { const r = await fetch(u, { method: 'HEAD', cache: 'no-store' }); if (r.status === 405 || r.status === 501) return null; return r.ok && !/text\/html/i.test(r.headers.get('content-type') || ''); } catch (e) { return false; } };
+let run = null;   // the last check: { total, done, bad: [files], unknown, busy }
+P.check = async step => { const list = files(), r = run = { total: list.length, done: 0, bad: [], unknown: 0, busy: true }; let i = 0;
+  const next = async () => { while (i < list.length) { const u = list[i++], ok = await there(u); if (ok === null) r.unknown++; else if (!ok) r.bad.push(u); r.done++; if (step && r.done % 12 === 0) step(r); } };
+  await Promise.all(Array.from({ length: 6 }, next)); r.busy = false; r.bad.sort(); if (step) step(r); return r; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+P.healthHtml = () => { const r = run, n = files().length, list = r && !r.busy ? r.bad : missing;
+  const line = !r ? `${n} photo files are listed in this page.${missing.length ? ` <strong>${missing.length} did not load on this visit.</strong>` : ''} Check that every one of them is at this address.`
+    : r.busy ? `Checking… ${r.done} of ${r.total}`
+    : r.unknown ? 'The server at this address does not answer this kind of check. Open one photo address directly to see whether it is there.'
+    : r.bad.length ? `<strong>${r.bad.length} of ${r.total} files are missing at this address.</strong> Upload them to the photos folder beside this page. Until then their frames draw the site’s own artwork.`
+    : `All ${r.total} files are at this address.`;
+  return `<div class="card mt24" id="photoHealth"><div class="row between wrap-gap"><span class="lbl">Photos</span><button class="btn btn-ghost btn-sm" data-a="photoHealth" ${r && r.busy ? 'disabled' : ''}>Check photos</button></div><p class="small mt8">${line}</p>${list.length ? `<p class="tiny muted mt8">${list.slice(0, 80).map(esc).join('<br>')}${list.length > 80 ? '<br>and ' + (list.length - 80) + ' more' : ''}</p>` : ''}</div>`; };
+F.A.photoHealth = () => { const draw = () => { const el = document.getElementById('photoHealth'); if (el) el.outerHTML = P.healthHtml(); }; P.check(draw); draw(); };
 })();
 
 /* ---- 07-pages-discover.js ---- */
@@ -14627,6 +14702,7 @@ FAM.errors = () => (window.FLINGR_ERRLOG ? window.FLINGR_ERRLOG.read() : []);
 FAM.healthHtml = () => { const errs = FAM.errors(), sw = 'serviceWorker' in navigator && navigator.serviceWorker.controller;
   return `<div id="famHealth"><div class="g g2 al-start"><div class="card"><span class="lbl">Storage on this browser</span>${FAM.storageHtml(8)}</div>
   <div class="card"><span class="lbl">App</span><p class="small mt8">${FAM.installed() ? 'Running as an installed app.' : sw ? 'Offline copy active: pages and photos load without a connection.' : /^https?:$/.test(location.protocol) ? 'Offline copy starts on the next visit.' : 'Opened from disk: no offline copy or install (needs the web address).'}</p></div></div>
+  ${F.photos && F.photos.healthHtml ? F.photos.healthHtml() : ''}
   <div class="card mt24"><div class="row between wrap-gap"><span class="lbl">Error log · ${errs.length ? errs.length + ' kinds of error' : 'no errors'}</span><span class="row wrap-gap">${errs.length ? '<button class="btn btn-ghost btn-sm" data-a="famErrCopy">Copy the log</button><button class="btn btn-ghost btn-sm" data-a="famErrClear">Clear</button>' : ''}</span></div>
   <p class="tiny muted mt8">Errors anyone hit on FLINGR, Velvet or Practice in this browser, newest first. Copy the log and send it with a bug report.</p>
   <div class="mt16">${errs.length ? errs.slice(0, 25).map(e => `<div class="fam-err"><div class="row between wrap-gap"><strong class="small">${html(e.msg)}</strong><span class="tiny muted">${html(NAMES[e.site] || e.site)} · ${html(e.route)} · ${fmtT(e.at)}${e.n > 1 ? ' · ×' + e.n : ''}</span></div>${e.src ? `<code>${html(e.src)}</code>` : ''}</div>`).join('') : '<p class="small muted">Nothing has gone wrong on this browser.</p>'}</div></div></div>`; };
